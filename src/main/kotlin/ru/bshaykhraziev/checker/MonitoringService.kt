@@ -56,18 +56,17 @@ class MonitoringService(
             null // unreachable or timeout
         }
 
-        val currentList = repository.getAll()
-        val prev = currentList.firstOrNull { it.url.equals(url, ignoreCase = true) }?.lastStatusCode
-        val changed = repository.updateLastStatus(url, newStatus)
-        if (changed) {
+        val update = repository.recordStatus(url, newStatus)
+        if (update.changed) {
+            val prevText = update.prev?.toString() ?: "нет ответа"
+            val currText = update.current?.toString() ?: "нет ответа"
             val msg = buildString {
-                append("Статус сайта: \n")
+                append("Статус сайта изменен (последние 3 совпали):\n")
                 append(url)
-                append("\n")
-                append("был: ")
-                append(prev?.toString() ?: "нет ответа")
+                append("\nбыл: ")
+                append(prevText)
                 append(" → стал: ")
-                append(newStatus?.toString() ?: "нет ответа")
+                append(currText)
             }
             try {
                 telegram.sendMessage(userId, msg, replyMarkup = telegram.toJsonElement(BotKeyboards.main()))

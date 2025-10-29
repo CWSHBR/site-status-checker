@@ -34,7 +34,19 @@ class SiteRepository(private val storagePath: Path) {
     private fun load(): SitesState {
         return try {
             val content = Files.readString(storagePath, StandardCharsets.UTF_8)
-            if (content.isBlank()) SitesState() else json.decodeFromString(content)
+            val decoded = if (content.isBlank()) SitesState() else json.decodeFromString<SitesState>(content)
+            // normalize/migrate entries for new fields
+            val normalized = decoded.copy(
+                sites = decoded.sites.map { e ->
+                    if (e.recentStatuses.isEmpty() && e.lastStableStatus == null && e.lastStatusCode != null) {
+                        e.copy(
+                            lastStableStatus = e.lastStatusCode,
+                            recentStatuses = listOf(e.lastStatusCode, e.lastStatusCode, e.lastStatusCode)
+                        )
+                    } else e
+                }
+            )
+            normalized
         } catch (e: Exception) {
             println("[SiteRepository] Failed to read storage: ${e.message}. Using empty state.")
             SitesState()
@@ -60,7 +72,7 @@ class SiteRepository(private val storagePath: Path) {
 
     suspend fun add(url: String): Boolean = mutex.withLock {
         if (state.sites.any { it.url.equals(url, ignoreCase = true) }) return@withLock false
-        state = state.copy(sites = state.sites + SiteEntry(url = url, lastStatusCode = null))
+        state = state.copy(sites = state.sites + SiteEntry(url = url, lastStatusCode = null, lastStableStatus = null, recentStatuses = emptyList()))
         save(state)
         true
     }
@@ -75,19 +87,34 @@ class SiteRepository(private val storagePath: Path) {
         changed
     }
 
-    suspend fun updateLastStatus(url: String, status: Int?): Boolean = mutex.withLock {
-        var changed = false
-        val updated = state.sites.map {
-            if (it.url.equals(url, ignoreCase = true)) {
-                if (it.lastStatusCode != status) changed = true
-                it.copy(lastStatusCode = status)
-            } else it
+    data class StableUpdate(val changed: Boolean, val prev: Int?, val current: Int?)
+
+    // Записать новый наблюденный статус и, если последние 3 одинаковы, обновить стабильный статус
+    suspend fun recordStatus(url: String, status: Int?): StableUpdate = mutex.withLock {
+        var result = StableUpdate(changed = false, prev = null, current = null)
+        val updated = state.sites.map { entry ->
+            if (!entry.url.equals(url, ignoreCase = true)) return@map entry
+
+            val prevStable = entry.lastStableStatus
+            val newRecent = (entry.recentStatuses + status).takeLast(3)
+            val isStableCandidate = newRecent.size >= 3 && newRecent.all { it == newRecent.last() }
+            val candidateStable = if (isStableCandidate) newRecent.last() else entry.lastStableStatus
+            val stableChanged = candidateStable != entry.lastStableStatus
+
+            if (stableChanged) {
+                result = StableUpdate(true, prevStable, candidateStable)
+            } else {
+                result = StableUpdate(false, prevStable, candidateStable)
+            }
+
+            entry.copy(
+                lastStatusCode = status,
+                recentStatuses = newRecent,
+                lastStableStatus = candidateStable
+            )
         }
-        if (changed) {
-            state = state.copy(sites = updated)
-            save(state)
-        }
-        changed
+        state = state.copy(sites = updated)
+        save(state)
+        result
     }
 }
-
